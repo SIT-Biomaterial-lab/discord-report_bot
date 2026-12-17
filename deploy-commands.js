@@ -1,5 +1,7 @@
+'use strict';
+
 const { REST, Routes, SlashCommandBuilder } = require('discord.js');
-require('dotenv').config();
+const { requireEnv } = require('./config');
 
 const commands = [
   new SlashCommandBuilder()
@@ -36,21 +38,18 @@ const commands = [
     .toJSON(),
 ];
 
-const rest = new REST().setToken(process.env.DISCORD_TOKEN);
+async function deploy() {
+  const { DISCORD_TOKEN, CLIENT_ID, GUILD_ID } = requireEnv('DISCORD_TOKEN', 'CLIENT_ID', 'GUILD_ID');
+  const rest = new REST().setToken(DISCORD_TOKEN);
+  console.log('スラッシュコマンドを登録中...');
+  // サーバー限定登録（既存仕様）。
+  await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
+  console.log('登録完了! Discordで /report を試してみてください。');
+}
 
-(async () => {
-  try {
-    console.log('スラッシュコマンドを登録中...');
-
-    // まずはサーバー限定登録(反映が速い)。全サーバーに公開したい場合は
-    // applicationGuildCommands → applicationCommands に変更してください。
-    await rest.put(
-      Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
-      { body: commands },
-    );
-
-    console.log('登録完了!Discordで /report を試してみてください。');
-  } catch (error) {
-    console.error(error);
-  }
-})();
+if (require.main === module) {
+  deploy().catch((error) => {
+    console.error('コマンド登録失敗:', error);
+    process.exitCode = 1;
+  });
+}

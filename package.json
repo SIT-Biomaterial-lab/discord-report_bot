@@ -1,15 +1,20 @@
 {
   "name": "discord-report-bot",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Gセミ/報告会テンプレートを出力するDiscordスラッシュコマンドBot",
   "main": "index.js",
   "scripts": {
     "deploy": "node deploy-commands.js",
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test",
+    "check": "node --check index.js && node --check deploy-commands.js && node --check config.js && node --check pdf-reader.js && node --check symbol-font.js && node --check report-parser.js && node --check discord-utils.js && node --check report-service.js"
   },
   "dependencies": {
     "discord.js": "^14.18.0",
     "dotenv": "^16.4.5",
-    "pdf-parse": "^1.1.1"
+    "pdfjs-dist": "5.6.205"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   }
 }
