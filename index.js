@@ -1,209 +1,164 @@
+'use strict';
+
 const { Client, GatewayIntentBits, Events, ChannelType } = require('discord.js');
-const pdfParse = require('pdf-parse');
-require('dotenv').config();
+const { getBotConfig } = require('./config');
+const { readAttachmentPdf } = require('./pdf-reader');
+const { emptyReport, extractReportFields, cleanName, buildTemplate } = require('./report-parser');
 const {
-  extractReportFields,
-  cleanName,
-  parseFilename,
-  buildTemplate,
-} = require('./report-parser');
+  getTodayJST, splitMessage, replyInteraction, sendTemplate, fetchForumThreads,
+} = require('./discord-utils');
+const { analyzeAttachment, planDelivery } = require('./report-service');
 
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent, // #報告資料 の添付ファイルを読むために必須
-  ],
-});
+const ALLOWED_MENTIONS = { parse: [], repliedUser: false };
 
-// #報告資料(資料が投稿されるチャンネル)
-const REPORT_CHANNEL_ID = process.env.REPORT_CHANNEL_ID;
-// 議事録(フォーラムチャンネル)
-const MINUTES_FORUM_ID = process.env.MINUTES_FORUM_ID;
-
-client.once(Events.ClientReady, (c) => {
-  console.log(`ログイン完了: ${c.user.tag}`);
-});
-
-// 日本時間で今日の日付を YYYY/MM/DD 形式にする
-function getTodayJST() {
-  const parts = new Intl.DateTimeFormat('ja-JP', {
-    timeZone: 'Asia/Tokyo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date());
-  const y = parts.find((p) => p.type === 'year').value;
-  const m = parts.find((p) => p.type === 'month').value;
-  const d = parts.find((p) => p.type === 'day').value;
-  return `${y}/${m}/${d}`;
-}
-
-// ---------------------------------------------
-// /report スラッシュコマンド(手動実行用)
-// ---------------------------------------------
-client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
-  if (interaction.commandName !== 'report') return;
-
+async function handleReportCommand(interaction) {
+  if (!interaction.isChatInputCommand() || interaction.commandName !== 'report') return;
   await interaction.deferReply();
 
-  const type = interaction.options.getString('type');
   const pdfAttachment = interaction.options.getAttachment('pdf');
-
-  let extracted = { title: null, name: null, reportContent: null, conclusion: null };
-
+  let extracted = emptyReport();
+  let warnings = [];
   if (pdfAttachment) {
     try {
-      const res = await fetch(pdfAttachment.url);
-      const buffer = Buffer.from(await res.arrayBuffer());
-      const parsed = await pdfParse(buffer);
+      const parsed = await readAttachmentPdf(pdfAttachment);
       extracted = extractReportFields(parsed.text);
-    } catch (err) {
-      console.error('PDF解析エラー:', err);
-      await interaction.editReply('PDFの読み込みに失敗しました。手入力のオプションで実行し直してください。');
+      warnings = [...parsed.warnings];
+      if (!extracted.date) warnings.push('PDFから有効な日付を検出できませんでした。');
+      if (!extracted.reportContent) warnings.push('報告内容を抽出できませんでした。');
+      if (!extracted.conclusion) warnings.push('結言を抽出できませんでした。');
+    } catch (error) {
+      console.error('PDF解析エラー:', error);
+      await interaction.editReply('PDFの読み込みに失敗しました。PDFを確認するか、手入力で実行し直してください。');
       return;
     }
   }
 
-  const title = interaction.options.getString('title') ?? extracted.title ?? '';
-  const name =
-    interaction.options.getString('name') ??
-    extracted.name ??
-    interaction.member?.displayName ??
-    interaction.user.username;
-
   const template = buildTemplate({
+    // 従来仕様: 手動コマンドの日付は日本時間の実行日。
     dateStr: getTodayJST(),
-    type,
-    name,
-    title,
+    type: interaction.options.getString('type', true),
+    name: interaction.options.getString('name') || cleanName(extracted.name) ||
+      interaction.member?.displayName || interaction.user.username,
+    title: interaction.options.getString('title') ?? extracted.title,
     reportContent: extracted.reportContent,
     conclusion: extracted.conclusion,
   });
 
-  await interaction.editReply({ content: template });
-});
+  await replyInteraction(interaction, template);
+  if (warnings.length) {
+    await interaction.followUp({ content: `⚠️ ${warnings.join('\n⚠️ ')}` });
+  }
+}
 
-// ---------------------------------------------
-// #報告資料 へのPDF投稿を検知 → 対応する議事録スレッドに自動反映
-// ---------------------------------------------
-client.on(Events.MessageCreate, async (message) => {
-  if (message.author.bot) return;
-  if (!REPORT_CHANNEL_ID || message.channelId !== REPORT_CHANNEL_ID) return;
+async function notify(message, text) {
+  for (const content of splitMessage(text)) await message.reply({ content });
+}
 
-  const pdfAttachments = message.attachments.filter((a) =>
-    a.name?.toLowerCase().endsWith('.pdf'),
-  );
-  if (pdfAttachments.size === 0) return;
+async function handleReportMessage(message, config) {
+  if (message.author.bot || !config.reportChannelId || message.channelId !== config.reportChannelId) return;
+  const attachments = [...message.attachments.values()].filter((a) => /\.pdf$/i.test(a.name || ''));
+  if (!attachments.length) return;
 
-  for (const attachment of pdfAttachments.values()) {
+  if (!config.minutesForumId) {
+    return notify(message, '⚠️ MINUTES_FORUM_ID が設定されていません。');
+  }
+  const forum = await message.client.channels.fetch(config.minutesForumId);
+  if (forum?.type !== ChannelType.GuildForum) {
+    return notify(message, '⚠️ MINUTES_FORUM_ID がフォーラムチャンネルを指していません。');
+  }
+
+  const reports = [];
+  for (const attachment of attachments) {
+    reports.push(await analyzeAttachment(attachment, message.author.username));
+  }
+  const threads = await fetchForumThreads(forum);
+  const plans = planDelivery(reports, threads);
+  const forwarded = new Set();
+
+  for (const plan of plans) {
+    const fileName = plan.attachment.name || 'PDF';
+    const warningNote = plan.warnings.length ? `\n⚠️ ${plan.warnings.join('\n⚠️ ')}` : '';
+    if (!plan.thread || plan.thread.locked) {
+      await notify(message, `⚠️ ${fileName}: ${plan.reason || '投稿先が無効です'}。利用可能なERRORスレッドもなく、手動対応が必要です。${warningNote}`);
+      continue;
+    }
+
+    let stage = '転送';
     try {
-      await handleReportPdf(message, attachment);
-    } catch (err) {
-      console.error('議事録スレッド反映エラー:', err);
-      await message.reply(`⚠️ ${attachment.name} の処理中にエラーが発生しました。`);
+      if (!forwarded.has(plan.thread.id)) {
+        if (plan.thread.archived) await plan.thread.setArchived(false);
+        await message.forward(plan.thread);
+        forwarded.add(plan.thread.id);
+      }
+      stage = 'テンプレート投稿';
+      await sendTemplate(plan.thread, plan.template);
+
+      const result = plan.reason
+        ? `⚠️ ${fileName}: ${plan.reason}。ERRORスレッドへ投稿しました: <#${plan.thread.id}>\n手動で確認・振り分けをお願いします。`
+        : `✅ ${fileName}: ${plan.name}さんの議事録スレッドに追加しました: <#${plan.thread.id}>`;
+      stage = '完了通知';
+      await notify(message, result + warningNote);
+    } catch (error) {
+      console.error(`議事録反映エラー（${stage}）:`, error);
+      const partial = forwarded.has(plan.thread.id) ? 'PDFの転送は済んでいます。' : '';
+      await notify(message, `⚠️ ${fileName}: ${stage}に失敗しました。${partial}議事録を確認して手動で対応してください。`);
     }
   }
-});
-
-// 対象スレッドに「①元のメッセージ(PDF)をDiscordのネイティブ転送機能で転送 → ②議事録テンプレートを投稿」の順で送る
-// message.forward() はファイルを再アップロードしないため、日本語ファイル名なども完全に保持される
-async function postToThread(thread, message, template) {
-  await message.forward(thread); // ① 転送
-  await thread.send({ content: template }); // ② テンプレート作成
 }
 
-async function handleReportPdf(message, attachment) {
-  const res = await fetch(attachment.url);
-  const buffer = Buffer.from(await res.arrayBuffer());
-  const parsed = await pdfParse(buffer);
-  const extracted = extractReportFields(parsed.text);
-  const fromFilename = parseFilename(attachment.name);
-
-  // 「日付が取れているか」を PDF が想定フォーマットかどうかの判定基準にする。
-  // 取れていない場合、氏名の抽出結果は信頼できないため
-  // Discordのユーザー名などにフォールバックせず「認識できなかった」ものとして扱う。
-  const isRecognized = Boolean(extracted.date);
-  const resolvedName = isRecognized ? (cleanName(extracted.name) || fromFilename.name) : null;
-
-  const type = fromFilename.type || '報告会';
-  const dateStr = extracted.date || getTodayJST();
-
-  const template = buildTemplate({
-    dateStr,
-    type,
-    name: resolvedName || `(氏名認識失敗: ${message.author.username})`,
-    title: extracted.title,
-    reportContent: extracted.reportContent,
-    conclusion: extracted.conclusion,
+function createBot(config) {
+  const client = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+    allowedMentions: ALLOWED_MENTIONS,
   });
 
-  if (!MINUTES_FORUM_ID) {
-    await message.reply('⚠️ 議事録フォーラムの設定(MINUTES_FORUM_ID)がされていません。');
-    return;
-  }
+  client.once(Events.ClientReady, (ready) => console.log(`ログイン完了: ${ready.user.tag}`));
+  client.on(Events.Error, (error) => console.error('Discordクライアントエラー:', error));
 
-  const forumChannel = await message.client.channels.fetch(MINUTES_FORUM_ID);
-  if (!forumChannel || forumChannel.type !== ChannelType.GuildForum) {
-    await message.reply('⚠️ MINUTES_FORUM_ID がフォーラムチャンネルを指していません。');
-    return;
-  }
+  client.on(Events.InteractionCreate, (interaction) => {
+    handleReportCommand(interaction).catch(async (error) => {
+      console.error('スラッシュコマンドエラー:', error);
+      try {
+        if (interaction.deferred || interaction.replied) {
+          await interaction.editReply('⚠️ 処理に失敗しました。ログを確認してください。');
+        } else if (interaction.isRepliable()) {
+          await interaction.reply('⚠️ 処理に失敗しました。');
+        }
+      } catch (replyError) { console.error('通知に失敗:', replyError); }
+    });
+  });
 
-  const FALLBACK_THREAD_NAME = 'ERROR';
+  // 自動投稿は順番に処理し、複数PDFのテンプレートが混在するのを防ぐ。
+  let queue = Promise.resolve();
+  client.on(Events.MessageCreate, (message) => {
+    if (message.author.bot || message.channelId !== config.reportChannelId) return;
+    queue = queue.then(() => handleReportMessage(message, config)).catch(async (error) => {
+      console.error('PDF自動反映エラー:', error);
+      try { await notify(message, '⚠️ PDFの自動反映に失敗しました。議事録を確認して手動で対応してください。'); }
+      catch (replyError) { console.error('通知に失敗:', replyError); }
+    });
+  });
 
-  const active = await forumChannel.threads.fetchActive();
-  const archived = await forumChannel.threads.fetchArchived();
-  const allThreads = [...active.threads.values(), ...archived.threads.values()];
-  const fallbackThread = allThreads.find((t) => t.name === FALLBACK_THREAD_NAME);
-
-  // フォーマットを認識できなかった場合: 氏名で検索せず即ERRORへ
-  if (!isRecognized || !resolvedName) {
-    const reason = !isRecognized
-      ? 'PDF内に日付(YYYY/MM/DD)が見つからず、想定フォーマットと判断できませんでした'
-      : '氏名を特定できませんでした(PDF・ファイル名のどちらからも取得失敗)';
-
-    if (fallbackThread) {
-      await postToThread(fallbackThread, message, template);
-      await message.reply(
-        `⚠️ ${attachment.name}: ${reason}。"${FALLBACK_THREAD_NAME}"スレッドに転送・投稿したので、手動で確認・振り分けをお願いします。`,
-      );
-    } else {
-      await message.reply(
-        `⚠️ ${attachment.name}: ${reason}。さらに"${FALLBACK_THREAD_NAME}"スレッドも見つからないため、投稿できませんでした。手動で対応してください。`,
-      );
-    }
-    return;
-  }
-
-  const threadName = `${resolvedName}_議事録`;
-  const existing = allThreads.find((t) => t.name === threadName);
-
-  if (existing) {
-    await postToThread(existing, message, template);
-    const warnings = [];
-    if (!extracted.reportContent) warnings.push('報告内容');
-    if (!extracted.conclusion) warnings.push('結言');
-    const warningNote = warnings.length
-      ? `\n⚠️ ${warnings.join('・')}の見出しが検出できず、テンプレートの該当欄が空欄です。手動で確認してください。`
-      : '';
-    await message.reply(
-      `✅ ${resolvedName}さんの議事録スレッドにPDFとテンプレートを追加しました: <#${existing.id}>${warningNote}`,
-    );
-    return;
-  }
-
-  // 氏名は認識できたが対応スレッドが見つからない場合も、新規作成はせずERRORへ
-  if (fallbackThread) {
-    await postToThread(fallbackThread, message, template);
-    await message.reply(
-      `⚠️ ${resolvedName}さんの議事録スレッドが見つからなかったため、"${FALLBACK_THREAD_NAME}"スレッドに転送・投稿しました: <#${fallbackThread.id}>\nお手数ですが手動で振り分けてください。`,
-    );
-  } else {
-    await message.reply(
-      `⚠️ ${resolvedName}さんの議事録スレッドが見つからず、"${FALLBACK_THREAD_NAME}"スレッドも見つかりませんでした。手動で対応してください。`,
-    );
-  }
+  return client;
 }
 
-client.login(process.env.DISCORD_TOKEN);
+async function main() {
+  const config = getBotConfig();
+  if (!config.reportChannelId || !config.minutesForumId) {
+    console.warn('REPORT_CHANNEL_ID / MINUTES_FORUM_ID を設定するまで自動反映機能は利用できません。');
+  }
+  const client = createBot(config);
+  await client.login(config.token);
+  const shutdown = () => client.destroy();
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error('起動失敗:', error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { createBot, handleReportCommand, handleReportMessage };
