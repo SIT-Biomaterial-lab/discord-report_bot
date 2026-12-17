@@ -80,7 +80,8 @@ test('学籍番号と氏名・ファイル名の取り扱い', () => {
 test('テンプレートの見出しと日本時間の日付', () => {
   assert.equal(getTodayJST(new Date('2026-12-15T15:01:00Z')), '2026/12/16');
   const result = buildTemplate({ dateStr: '2026/12/16', type: 'Gセミ', name: '田中', title: 'α' });
-  assert.equal(result, '2026/12/16 Gセミ 田中\n## α\n### 報告内容\n\n\n### 結言\n\n\n### 議論');
+  assert.equal(result, '2026/12/16 Gセミ 田中\n## α\n### 報告内容\n\n\n### 結言\n');
+  assert.equal(buildTemplate({ dateStr: '2026/12/16', type: 'Gセミ', name: '田中', title: 'α', conclusion: '結論' }).endsWith('### 結言\n結論'), true);
 });
 
 test('2000文字上限、改行、絵文字、全データ保持', () => {

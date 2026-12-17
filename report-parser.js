@@ -131,8 +131,6 @@ function buildTemplate({ dateStr, type, name, title, reportContent, conclusion }
     '',
     '### 結言',
     conclusion || '',
-    '',
-    '### 議論',
   ].join('\n');
 }
 
